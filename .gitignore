@@ -24,3 +24,4 @@ outputs/
 move.sh
 
 *.tar.gz
+gee-key.json

@@ -35,11 +35,39 @@ import xarray as xr
 from ..definitions import DATA_PATH
 from ..utils import compute_ndvi
 from .cloud_adapter import upsample_500_to_250
+from .whittaker_features import envelope_dip
 
 log = logging.getLogger(__name__)
 
 
 # ── Module-level helper for multiprocessing (must be picklable) ────────────────
+
+def _fit_envelope(y, w, llas, envelope_p, dip_repair=None, dip_window=14, dip_iters=2):
+    """Asymmetric Whittaker upper envelope, optionally with envelope-dip repair.
+
+    With ``dip_repair`` set, observations on timesteps where the fitted envelope sags
+    and recovers by more than ``dip_repair`` NDVI within ``dip_window`` days
+    (:func:`envelope_dip`) get weight 0 and the envelope is refitted, up to
+    ``dip_iters`` times. These are runs of cloud-contaminated observations the cloud
+    mask missed; without them the envelope interpolates from the clean observations
+    around the run, and the residual detector then flags the run as cloud.
+    """
+    from modape.whittaker import ws2doptvp
+
+    z, _ = ws2doptvp(y, w, llas, envelope_p)
+    if dip_repair is None:
+        return z
+    w = w.copy()
+    for _ in range(dip_iters):
+        bad = (envelope_dip(np.asarray(z), dip_window) > dip_repair) & (w > 0)
+        if not bad.any():
+            break
+        w[bad] = 0.0
+        if w.sum() == 0:
+            break
+        z, _ = ws2doptvp(y, w, llas, envelope_p)
+    return z
+
 
 def _detect_pixel(
     ndvi_ts, doy, mod_weights, landcover_class,
@@ -48,14 +76,13 @@ def _detect_pixel(
     min_abs_residual_default, floor_residual_default,
     llas, half_normal_corr,
     envelope_p=0.99,
+    dip_repair=None, dip_window=14, dip_iters=2,
 ):
     """Standalone per-pixel cloud detection callable for process-pool workers.
 
     Mirrors ``WhittakerPipeline.detect_clouds`` but captures all configuration
     as plain arguments so it can be pickled by joblib's process backend.
     """
-    from modape.whittaker import ws2doptvp
-
     if min_clear_obs    is None: min_clear_obs    = min_clear_obs_default
     if max_pos_residual is None: max_pos_residual = max_pos_residual_default
     if min_abs_residual is None: min_abs_residual = min_abs_residual_default
@@ -80,7 +107,7 @@ def _detect_pixel(
     # ws2doptvp convention: p > 0.5 → upper envelope (observations above the
     # smooth get weight p; observations below get weight 1-p, so cloud dips
     # with p close to 1 carry weight ~0 and are effectively ignored).
-    z, _ = ws2doptvp(y, w, llas, envelope_p)
+    z = _fit_envelope(y, w, llas, envelope_p, dip_repair, dip_window, dip_iters)
     ndvi_smooth = np.clip(z, -1.0, 1.0).astype(np.float32)
 
     residuals = ndvi_ts.astype(np.float32) - ndvi_smooth
@@ -139,7 +166,10 @@ class WhittakerPipeline:
         ``"strict"`` (cloud | mixed | shadow | aerosol≥2 | cirrus | internal),
         ``"cloud_state"`` (bits 0-1 only: 01=cloudy, 10=mixed),
         ``"internal"`` (bit 10 internal flag only),
-        ``"binned"`` (bits 0-1: 10=mixed, 11=not-set — MODIS science team convention).
+        ``"binned"`` (bits 0-1: 10=mixed, 11=not-set — MODIS science team convention),
+        ``"hard_clear"`` (s2-resolution rule: requires cloud state 00 and
+        rejects shadow, cirrus bits 8-9, internal cloud, snow bits 12/15,
+        cloud adjacency and fill 65535; aerosol not filtered).
         Default ``"binned"``.
     weight_source:
         Source used to generate per-pixel weights for Whittaker smoothing and
@@ -288,6 +318,9 @@ class WhittakerPipeline:
         weight_source: str = "mod35",
         k: float | dict[int, float] | None = None,
         envelope_p: float = 0.99,
+        dip_repair: float | None = None,
+        dip_window: int = 14,
+        dip_iters: int = 2,
     ) -> None:
         self.product = product          # "MOD09GQ" or "MOD09GA"
         self.path_250   = Path(path_250)   if path_250   else self.DEFAULT_250
@@ -302,6 +335,10 @@ class WhittakerPipeline:
         elif k is not None:
             self.LC_K_DEFAULT = float(k)   # single value overrides the default
         self.envelope_p = float(envelope_p)
+        # Envelope-dip repair (opt-in): see _fit_envelope. None = single-pass envelope.
+        self.dip_repair = None if dip_repair is None else float(dip_repair)
+        self.dip_window = int(dip_window)
+        self.dip_iters = int(dip_iters)
         self._store_cache: dict[str, zarr.Group] = {}
 
     # ── Private zarr helpers ──────────────────────────────────────────────────
@@ -765,7 +802,10 @@ class WhittakerPipeline:
             primary_nan   = np.isnan(mod35_mask)
         is_cloud     = primary_cloud | algo_cloud
         is_uncertain = algo_uncertain | primary_nan
-        soft_score   = np.where(is_cloud, 0.0,
+        # No observation (missing granule or fill) is not a clear observation: 0, like cloud.
+        # Previously such pixels fell through to 1.0 whenever the QA source had no flag.
+        no_obs       = np.isnan(ndvi_raw)
+        soft_score   = np.where(is_cloud | no_obs, 0.0,
                        np.where(is_uncertain, 0.5, 1.0)).astype(np.float32)
 
         # ── Assemble dataset ─────────────────────────────────────────────────
@@ -919,8 +959,6 @@ class WhittakerPipeline:
         CloudDetectionResult
             cloud_mask, uncertain_mask, ndvi_smooth, residuals.
         """
-        from modape.whittaker import ws2doptvp  # lazy import — optional dependency
-
         if min_clear_obs is None:
             min_clear_obs = self.MIN_CLEAR_OBS
         if max_pos_residual is None:
@@ -955,7 +993,8 @@ class WhittakerPipeline:
         # the smooth carry weight 0.99 (tracked closely) while observations below
         # (cloud dips) carry weight 0.01 (largely ignored). Iterates internally
         # up to 10 times until convergence.
-        z, _ = ws2doptvp(y, w, self._LLAS, self.envelope_p)
+        z = _fit_envelope(y, w, self._LLAS, self.envelope_p,
+                          self.dip_repair, self.dip_window, self.dip_iters)
         ndvi_smooth = np.clip(z, -1.0, 1.0).astype(np.float32)
 
         # ── Step 2: residuals ─────────────────────────────────────────────────
@@ -1078,6 +1117,7 @@ class WhittakerPipeline:
                 self.MIN_ABS_RESIDUAL, self.FLOOR_RESIDUAL,
                 self._LLAS, self._HALF_NORMAL_CORR,
                 self.envelope_p,
+                self.dip_repair, self.dip_window, self.dip_iters,
             )
             for i in range(N)
         )

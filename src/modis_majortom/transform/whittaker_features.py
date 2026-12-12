@@ -16,6 +16,7 @@ Typical usage
 >>> fwd, bwd = forward_backward_gap(sup, days)
 >>> sl   = local_slope(z, days)
 >>> hr   = high_risk_mask(rl, sl)           # (T,H,W) uint8
+>>> dip  = envelope_dip(z, k=14)            # (T,H,W) float32
 >>> max_rl = rl.max(axis=0)                 # (H,W) — series-level scalar per pixel
 """
 from __future__ import annotations
@@ -288,3 +289,33 @@ def high_risk_mask(
     run_flag = run_len > run_length_threshold                                   # (T, H, W)
 
     return (run_flag & slope_flag).astype(np.uint8)
+
+
+def envelope_dip(z: np.ndarray, k: int = 14) -> np.ndarray:
+    """Depth of a sag-and-recover ("V") in an upper envelope along the time axis.
+
+    ``dip(t) = min(max z[t−k..t], max z[t..t+k]) − z(t)``, clipped at 0. A run of cloud-
+    contaminated observations that passed the cloud mask, with no clean observation in
+    the window, pulls the envelope down and it recovers afterwards — large dip. Monotone
+    trajectories (green-up, senescence, harvest without regrowth) give 0. Windows are in
+    timesteps (= days for a dense daily series) and are truncated at the series edges,
+    where the score is therefore 0. NaN in ``z`` → NaN out.
+
+    Parameters
+    ----------
+    z : (T, ...) float — smoothed envelope, time first.
+    k : int — timesteps on each side.
+
+    Returns
+    -------
+    (T, ...) float32
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    z = np.asarray(z, dtype=np.float32)
+    e = np.where(np.isnan(z), -np.inf, z)
+    pad = [(0, 0)] * (z.ndim - 1)
+    past = sliding_window_view(np.pad(e, [(k, 0)] + pad, constant_values=-np.inf), k + 1, axis=0).max(-1)
+    futr = sliding_window_view(np.pad(e, [(0, k)] + pad, constant_values=-np.inf), k + 1, axis=0).max(-1)
+    dip = np.clip(np.minimum(past, futr) - e, 0.0, None)
+    return np.where(np.isnan(z), np.nan, dip).astype(np.float32)

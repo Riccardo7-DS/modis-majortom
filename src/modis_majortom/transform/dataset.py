@@ -140,7 +140,8 @@ class MODISSource(AncillarySource):
         b02 = raw["sur_refl_b02"][date][grid_id][:].astype(np.float32)
         if b01.shape[-1] == self.PATCH_PX // 2:
             b01, b02 = upsample_500_to_250(b01), upsample_500_to_250(b02)
-        ndvi_obs = np.asarray(compute_ndvi(b02, b01, fill_below=-0.05), dtype=np.float32)
+        # compute_ndvi(red, nir): b01 = red, b02 = NIR. (Was (b02, b01) → −NDVI until 2026-10-10.)
+        ndvi_obs = np.asarray(compute_ndvi(b01, b02, fill_below=-0.05), dtype=np.float32)
 
         # ndvi_envelope + soft_score from GA-processed zarr (256×256, 500 m).
         # Upsample 2× so all bands share the 512×512 GQ coordinate frame expected by reproject().
@@ -247,7 +248,7 @@ class RawGAMODISSource(AncillarySource):
         state = raw["state_1km"][date][grid_id][:].astype(np.int32)
 
         ndvi_obs = np.asarray(
-            compute_ndvi(b02, b01, fill_below=-0.05), dtype=np.float32
+            compute_ndvi(b01, b02, fill_below=-0.05), dtype=np.float32  # (red, nir)
         )
         # bits 0-1 of state_1km: 0 = clear, 1 = cloudy, 2 = mixed, 3 = unknown
         soft = ((state & 3) == 0).astype(np.float32)

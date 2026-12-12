@@ -2633,8 +2633,39 @@ class MODISQCMask:
     # -----------------------------
     def state_1km_cloud_mask(
         QA: np.ndarray,
-        algorithm: Literal["strict", "internal", "cloud_state", "cloud_only", "binned"] = "strict"
+        algorithm: Literal[
+            "strict", "internal", "cloud_state", "cloud_only", "binned", "hard_clear"
+        ] = "strict",
+        num_observations: np.ndarray | None = None,
         ) -> np.ndarray:
+        """Decode the MOD09GA ``state_1km`` QA word into a cloud mask.
+
+        Returns True = cloudy / rejected for every algorithm.
+
+        ``"hard_clear"`` is the hard rule used in the s2-resolution
+        experiments (``modis_s2.qa.state_clear``). A pixel is accepted only if
+        cloud state (bits 0-1) is ``00``, shadow (bit 2), both cirrus bits
+        (8-9), internal cloud (bit 10), MOD35 snow/ice (bit 12), cloud
+        adjacency (bit 13) and internal snow (bit 15) are all 0, and the word
+        is not the fill value 65535. Aerosol (bits 6-7) and land/water
+        (bits 3-5) are not filtered. If ``num_observations``
+        (``num_observations_1km``) is given, pixels with no observations are
+        rejected as well; it is ignored by the other algorithms.
+        """
+        if algorithm == "hard_clear":
+            qa = np.asarray(QA)
+            if qa.dtype.kind not in "iu" or (qa < 0).any() or (qa > 0xFFFF).any():
+                raise ValueError("hard_clear needs lossless unsigned 16-bit state_1km values")
+            qa = qa.astype(np.uint32, copy=False)
+            clear = (qa != 0xFFFF) & ((qa & 0b11) == 0) & (((qa >> 8) & 0b11) == 0)
+            for bit in (2, 10, 12, 13, 15):
+                clear &= ((qa >> bit) & 1) == 0
+            if num_observations is not None:
+                nobs = np.asarray(num_observations)
+                if nobs.shape != qa.shape:
+                    raise ValueError("state_1km and num_observations must share a grid")
+                clear &= nobs > 0
+            return ~clear
 
         cloud_state = MODISQCMask._bits(QA, 0, 2)
         shadow      = MODISQCMask._bits(QA, 2, 1)
