@@ -26,7 +26,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from ..utils import prepare, minio_client, setup_minio_config, extract_object_from_minio
 from pyproj import Transformer
 import ee, geemap
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import io
 from pystac_client import Client
 import pyproj
 try:
@@ -342,6 +343,11 @@ class EarthAccessDownloader:
         self.bbox = bbox
         self.collection_name = collection_name
 
+        # Lazy state of the VIIRS-fire / FIRMS readers, filled on first use
+        self._geo_search_cache: dict[tuple[str, str], list] = {}  # (VNP03 short_name, day) -> granules
+        self._ee_ready = False                                    # GEE initialised
+        self._firms_queried_dates: set[str] = set()               # days fetched by _download_firms_points
+
         self._check_cloud_or_local(data_dir, args.store_cloud)
 
         self._crs = crs
@@ -627,6 +633,7 @@ class EarthAccessDownloader:
         """
         Search and download data for missing dates within a given date range.
         """
+        Path(self.granule_dir).mkdir(parents=True, exist_ok=True)  # cleanup can leave it missing between batches
 
         if date_range is None:
             date_range = self.date_range
@@ -662,6 +669,11 @@ class EarthAccessDownloader:
         if not missing_ranges:
             logger.info("✅ No missing dates to download.")
             self.files = None
+            return
+
+        if self.raw_data_type == "csv":
+            # FIRMS fire points come from GEE / the FIRMS API, not Earthdata granules
+            self.files = self._download_firms_points(missing_ranges)
             return
 
         for sub_range in missing_ranges:
@@ -2022,6 +2034,21 @@ class EarthAccessDownloader:
                 patch_size,
                 max_null_fraction,
             )
+        elif self.raw_data_type == "csv":
+            written_dates = self._stream_firms_points(
+                patches_grp,
+                compressor,
+                tile_to_grid,
+                patch_size,
+            )
+        elif self.short_name.startswith("VNP14IMG"):
+            written_dates = self._stream_viirs_fire_swath(
+                patches_grp,
+                compressor,
+                tile_to_grid,
+                patch_size,
+                max_null_fraction,
+            )
         else:
             written_dates = self._stream_modis_tiles(
                 patches_grp=patches_grp,
@@ -2222,6 +2249,556 @@ class EarthAccessDownloader:
             logger.info(f"Written {cnt} patches for date {d}")
 
         return set(written_counts.keys())
+
+    # ------------------------
+    # VIIRS active fires (VNP14IMG / VNP14IMG_NRT L2 swath, 375 m)
+    # ------------------------
+    # "fire mask" classes: 0 not-processed, 1 bowtie deletion, 2 glint, 3 water,
+    # 4 cloud, 5 clear land, 6 unclassified, 7/8/9 low/nominal/high-confidence fire.
+    # 0 doubles as fill for pixels no swath of the day observed.
+    VIIRS_FIRE_VARIABLES = ("fire_mask", "frp")
+    VIIRS_FIRE_MASK_FILL = 0
+    VIIRS_FIRE_MASK_MIN_VALID = 2  # classes 0 and 1 carry no observation
+    # I-band pixels grow to ~0.8 km at the scan edge; nearest source centre is
+    # always within ~0.6 km of a target pixel inside the swath.
+    VIIRS_RADIUS_OF_INFLUENCE_M = 800
+
+    @staticmethod
+    def _parse_viirs_granule_name(file_path: str | Path) -> dict:
+        """Split ``PRODUCT.AYYYYDDD.HHMM.CCC.<...>.nc`` into its components."""
+        name = Path(file_path).name
+        m = re.match(
+            r"^(?P<product>[A-Z0-9_]+)\.A(?P<date>\d{7})\.(?P<time>\d{4})\.(?P<collection>\d{3})\.",
+            name,
+        )
+        if not m:
+            raise ValueError(f"Cannot parse VIIRS granule name: '{name}'")
+        return m.groupdict()
+
+    @contextmanager
+    def _viirs_geolocation_file(self, file_path: str | Path):
+        """Download the VNP03IMG granule matching a VNP14IMG granule to a temp dir.
+
+        VNP14IMG carries no per-pixel lat/lon, so — like MOD35 with MOD03 — each
+        swath needs its geolocation companion (~185 MB). The file is deleted when the
+        context exits. Searches are cached per day to avoid one CMR query per granule.
+        """
+        parts = self._parse_viirs_granule_name(file_path)
+        geo_short_name = parts["product"].replace("VNP14IMG", "VNP03IMG")
+        stem = f"{geo_short_name}.A{parts['date']}.{parts['time']}.{parts['collection']}."
+        date_iso = datetime.strptime(parts["date"], "%Y%j").strftime("%Y-%m-%d")
+
+        cache = self._geo_search_cache
+        if (geo_short_name, date_iso) not in cache:
+            search_kwargs = {"short_name": geo_short_name, "temporal": (date_iso, date_iso)}
+            if self.bbox:
+                search_kwargs["bounding_box"] = tuple(self.bbox)
+            cache[(geo_short_name, date_iso)] = earthaccess.search_data(**search_kwargs)
+
+        matches = [
+            g for g in cache[(geo_short_name, date_iso)]
+            if any(Path(link).name.startswith(stem) for link in g.data_links())
+        ]
+        if not matches:
+            raise FileNotFoundError(f"No {geo_short_name} granule found for {stem}")
+
+        # temp_dir may have been removed by the CLI's --delete_temp flag
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="vnp03_", dir=self.temp_dir) as tmpdir:
+            paths = earthaccess.download(matches[:1], tmpdir)
+            if not paths:
+                raise FileNotFoundError(f"Download of {stem} returned no file")
+            yield Path(paths[0])
+
+    def _read_viirs_fire_swath(self, file_path: str | Path):
+        """Read the fire mask, its VNP03IMG lat/lon and the fire-pixel list of one granule.
+
+        Returns
+        -------
+        fire_mask : (H, W) uint8
+        lat, lon : (H, W) float32, fill -999.9
+        fire_points : dict with 1-D ``latitude``, ``longitude``, ``power`` (FRP, MW)
+        """
+        import h5py
+
+        with h5py.File(file_path, "r") as f:
+            fire_mask = f["fire mask"][:]
+            # FP_* datasets are absent when the granule has no fire pixels
+            fire_points = {
+                k: f[f"FP_{k}"][:] if f"FP_{k}" in f else np.empty(0, np.float32)
+                for k in ("latitude", "longitude", "power")
+            }
+
+        with self._viirs_geolocation_file(file_path) as geo_path:
+            with h5py.File(geo_path, "r") as g:
+                lat = g["geolocation_data/latitude"][:]
+                lon = g["geolocation_data/longitude"][:]
+
+        if lat.shape != fire_mask.shape:
+            raise ValueError(
+                f"Shape mismatch — fire mask: {fire_mask.shape}, VNP03IMG lat/lon: {lat.shape}"
+            )
+        return fire_mask, lat, lon, fire_points
+
+    def _cells_in_bbox(self, tile_to_grid: dict) -> list[tuple]:
+        """MajorTOM cells ``(gid, lat, lon)`` whose centre lies in ``self.bbox`` (all if unset)."""
+        cells = sum(tile_to_grid.values(), [])
+        if self.bbox:
+            lon_min, lat_min, lon_max, lat_max = self.bbox
+            cells = [
+                c for c in cells
+                if lon_min <= c[2] <= lon_max and lat_min <= c[1] <= lat_max
+            ]
+        if not cells:
+            logger.warning(f"No MajorTOM grid cells inside bbox {self.bbox}")
+        return cells
+
+    def _viirs_target_area(
+        self, cells: list[tuple], half: int
+    ) -> tuple[geometry.AreaDefinition, np.ndarray, np.ndarray]:
+        """One sinusoidal AreaDefinition covering every candidate MajorTOM patch.
+
+        The area sits on the global pixel grid of ``self.calculations``, so each
+        patch is a plain slice and lines up with patches cut from MODIS tiles.
+
+        Returns the area plus each cell's centre (row, col) inside it.
+        """
+        lats = np.array([lat for _, lat, _ in cells])
+        lons = np.array([lon for _, _, lon in cells])
+        x, y = self.calculations.latlon_to_sinu(lats, lons)
+        rows, cols = self.calculations.xy_to_global_pixel(x, y)
+
+        r0, c0 = rows.min() - half, cols.min() - half
+        r1, c1 = rows.max() + half, cols.max() + half
+        x_min, y_max = self.calculations.global_pixel_to_xy(r0, c0)
+        x_max, y_min = self.calculations.global_pixel_to_xy(r1, c1)
+
+        area = geometry.AreaDefinition(
+            "majortom_sinu",
+            "MajorTOM patches on the MODIS sinusoidal grid",
+            "sinu",
+            self.calculations.SINU_PROJ4,
+            int(c1 - c0),
+            int(r1 - r0),
+            (x_min, y_min, x_max, y_max),
+        )
+        logger.info(f"🗺️ VIIRS target area: {area.height}×{area.width} px for {len(cells)} grid cells")
+        return area, rows - r0, cols - c0
+
+    def _resample_viirs_fire_granule(
+        self,
+        file_path: str | Path,
+        area: geometry.AreaDefinition,
+        swath_proc: "MOD35SwathProcessor",
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Resample one granule onto ``area``.
+
+        Returns ``(fire_mask, frp)`` on the area grid, or None if the swath misses it.
+        FRP is the max ``FP_power`` of the fire pixels whose centre falls in each
+        target pixel (0 where none).
+        """
+        fire_mask, lat, lon, fire_points = self._read_viirs_fire_swath(file_path)
+
+        # Prune to the area before building the kd-tree (a granule is ~41 M pixels).
+        # Sinusoidal y = R * lat, so the area's latitude band is exact.
+        x_min, y_min, x_max, y_max = area.area_extent
+        margin = self.VIIRS_RADIUS_OF_INFLUENCE_M
+        lat_lo = np.rad2deg((y_min - margin) / self.calculations.R)
+        lat_hi = np.rad2deg((y_max + margin) / self.calculations.R)
+        keep = (fire_mask >= self.VIIRS_FIRE_MASK_MIN_VALID) & (lat >= lat_lo) & (lat <= lat_hi)
+        if not keep.any():
+            return None
+
+        lat, lon, values = lat[keep], lon[keep], fire_mask[keep]
+        x, _ = self.calculations.latlon_to_sinu(lat, lon)
+        keep = (x >= x_min - margin) & (x <= x_max + margin)
+        if not keep.any():
+            return None
+
+        swath_def = swath_proc._build_swath_def(lat[keep], lon[keep])
+        mask_grid = swath_proc._resample(swath_def, area, values[keep]).astype(np.uint8)
+
+        frp_grid = np.zeros(area.shape, dtype=np.float32)
+        self._rasterise_points_max(
+            frp_grid, area, fire_points["latitude"], fire_points["longitude"], fire_points["power"]
+        )
+        return mask_grid, frp_grid
+
+    def _rasterise_points_max(self, grid: np.ndarray, area, lat: np.ndarray,
+                              lon: np.ndarray, values: np.ndarray) -> None:
+        """Burn point values into ``grid`` (on ``area``) in place, keeping the max per pixel.
+
+        Each point goes to the target pixel containing its centre, the same rule
+        used for VNP14IMG ``FP_power``, so point and swath products co-register.
+        """
+        if not np.size(values):
+            return
+        x_min, _, _, y_max = area.area_extent
+        fx, fy = self.calculations.latlon_to_sinu(np.asarray(lat), np.asarray(lon))
+        px = self.calculations.PIXEL_SIZE
+        cols = np.floor((fx - x_min) / px).astype(np.int64)
+        rows = np.floor((y_max - fy) / px).astype(np.int64)
+        inside = (rows >= 0) & (rows < area.height) & (cols >= 0) & (cols < area.width)
+        # fmax ignores NaN, so NaN-initialised grids (e.g. brightness) work too
+        np.fmax.at(grid, (rows[inside], cols[inside]), np.asarray(values)[inside].astype(grid.dtype))
+
+    def _write_patch(self, patches_grp, var: str, date_str: str, gid: str,
+                     patch: np.ndarray, dtype: str, compressor) -> None:
+        """Create or overwrite ``patches/<var>/<date>/<gid>``."""
+        date_grp = patches_grp.require_group(var).require_group(date_str)
+        patch = np.ascontiguousarray(patch, dtype=dtype)
+        if gid in date_grp:
+            date_grp[gid][:] = patch
+        else:
+            arr = date_grp.create(
+                name=gid, shape=patch.shape, chunks=patch.shape,
+                dtype=dtype, compressor=compressor,
+            )
+            arr[:] = patch
+
+    def _stream_viirs_fire_swath(
+        self,
+        patches_grp: zarr.Group,
+        compressor,
+        tile_to_grid: dict,
+        patch_size: int,
+        max_null_fraction: float,
+    ) -> set[str]:
+        """Stream VNP14IMG swaths into the sparse MajorTOM Zarr as daily composites.
+
+        All overpasses of a UTC day are merged per pixel with a max, following the
+        MOD14A1 daily convention: fire classes (7-9) win over clear/cloud/water, and
+        FRP keeps the strongest detection. Written variables:
+
+        - ``fire_mask`` uint8, VNP14IMG classes, 0 = not observed that day
+        - ``frp`` float32 MW, 0 = observed without fire, NaN = not observed
+
+        Only MajorTOM cells whose centre lies in ``self.bbox`` are written, and a
+        patch is skipped when more than ``max_null_fraction`` of it was not observed.
+        """
+        HALF = patch_size
+        fill = self.VIIRS_FIRE_MASK_FILL
+
+        variables = self.variable if isinstance(self.variable, (list, tuple)) else [self.variable]
+        unknown = set(variables) - set(self.VIIRS_FIRE_VARIABLES)
+        if unknown:
+            raise ValueError(f"Unsupported VIIRS fire variables {sorted(unknown)}; choose from {self.VIIRS_FIRE_VARIABLES}")
+
+        cells = self._cells_in_bbox(tile_to_grid)
+        if not cells:
+            return set()
+
+        area, cell_rows, cell_cols = self._viirs_target_area(cells, HALF)
+
+        # MOD35SwathProcessor's swath-definition and nearest-neighbour helpers are
+        # sensor-agnostic; reuse them with the VIIRS radius and an integer fill.
+        swath_proc = MOD35SwathProcessor(
+            radius_of_influence=self.VIIRS_RADIUS_OF_INFLUENCE_M,
+            fill_value=fill,
+            nprocs=1,
+        )
+
+        files_by_date = defaultdict(list)
+        for file_path in self.files:
+            files_by_date[str(np.datetime64(self._get_date(file_path), "D"))].append(file_path)
+
+        logger.info(f"🔥 Streaming {len(self.files)} VIIRS fire swaths over {len(files_by_date)} days")
+        written_counts = defaultdict(int)
+
+        for date_str, files in tqdm(sorted(files_by_date.items()), desc="VIIRS fire days"):
+            fire_mask = np.full(area.shape, fill, dtype=np.uint8)
+            frp = np.zeros(area.shape, dtype=np.float32)
+            n_used = 0
+
+            for file_path in files:
+                try:
+                    granule = self._resample_viirs_fire_granule(file_path, area, swath_proc)
+                except Exception as e:  # broad on purpose: one bad granule (HDF5, CMR, network) must not abort the day
+                    logger.error(f"❌ VIIRS fire error {file_path}: {e}", exc_info=True)
+                    continue
+                if granule is None:
+                    continue
+                np.maximum(fire_mask, granule[0], out=fire_mask)
+                np.maximum(frp, granule[1], out=frp)
+                n_used += 1
+
+            if n_used == 0:
+                continue
+
+            # Unobserved pixels get NaN FRP, unless a fire point landed there anyway
+            # (fire-pixel centres and the nearest-neighbour mask can disagree at swath edges).
+            frp[(fire_mask == fill) & (frp == 0)] = np.nan
+            day_data = {"fire_mask": (fire_mask, "uint8"), "frp": (frp, "float32")}
+
+            for (gid, _, _), r, c in zip(cells, cell_rows, cell_cols):
+                window = (slice(r - HALF, r + HALF), slice(c - HALF, c + HALF))
+                if (fire_mask[window] == fill).mean() > max_null_fraction:
+                    continue
+                for var in variables:
+                    data, dtype = day_data[var]
+                    self._write_patch(patches_grp, var, date_str, str(gid), data[window], dtype, compressor)
+                written_counts[date_str] += 1
+
+        for d, cnt in sorted(written_counts.items()):
+            logger.info(f"Written {cnt} patches for date {d}")
+
+        return set(written_counts.keys())
+
+    # ------------------------
+    # FIRMS active-fire points
+    # ------------------------
+    # Fire-detection point products, keyed by short_name. Each lists its sources
+    # as (kind, FIRMS source, first date, last date or None), picked by date:
+    # - VIIRS_NRT_FIRMS: operational (NRT) VIIRS 375 m detections, as an onboard
+    #   pipeline would have produced them. <= 2021 from the S-NPP NRT archive
+    #   mirrored on GEE (sat-io, frozen 2022-04); >= 2024-01-17 from FIRMS
+    #   VIIRS_NOAA21_NRT (FIRMS keeps NOAA-21 NRT online instead of replacing it
+    #   with standard-processing data).
+    # - MCD14ML: MODIS Collection 6.1 Terra + Aqua 1 km fire locations; FIRMS
+    #   MODIS_SP is the MCD14ML archive (version 6.03).
+    # Variables map to (dtype, value written where there is no detection).
+    FIRMS_PRODUCTS = {
+        "VIIRS_NRT_FIRMS": {
+            "sources": [("gee", "VNP14IMGTDL_NRT", "2012-01-19", "2021-12-31"),
+                        ("api", "VIIRS_NOAA21_NRT", "2024-01-17", None)],
+            "columns": ("latitude", "longitude", "acq_date", "acq_time", "satellite", "version",
+                        "confidence", "frp", "bright_ti4", "bright_ti5", "scan", "track", "daynight"),
+            "confidence_codes": {"l": 1, "n": 2, "h": 3},
+            "variables": {"frp": ("float32", 0), "confidence": ("uint8", 0),
+                          "bright_ti4": ("float32", np.nan), "bright_ti5": ("float32", np.nan)},
+        },
+        "MCD14ML": {
+            "sources": [("api", "MODIS_SP", "2000-11-01", None)],
+            "columns": ("latitude", "longitude", "acq_date", "acq_time", "satellite", "version",
+                        "confidence", "frp", "brightness", "bright_t31", "scan", "track", "daynight", "type"),
+            "confidence_codes": None,  # already a 0-100 percentage
+            "variables": {"frp": ("float32", 0), "confidence": ("uint8", 255),
+                          "brightness": ("float32", np.nan), "bright_t31": ("float32", np.nan),
+                          "type": ("uint8", 255)},
+        },
+    }
+    FIRMS_GEE_NRT_ASSET = "projects/sat-io/open-datasets/VIIRS/VNP14IMGTDL_NRT_{year}"
+    FIRMS_API_URL = "https://firms.modaps.eosdis.nasa.gov/api/area/csv/{key}/{source}/{bbox}/{days}/{date}"
+    FIRMS_API_MAX_DAYS = 5
+    FIRMS_GEE_PAGE = 5000  # getInfo() returns at most 5000 features
+    # Points of one overpass span a few minutes (consecutive 5/6-min granules);
+    # overpasses of the same place by one satellite are >= ~50 min apart.
+    FIRMS_OVERPASS_GAP_MIN = 20
+
+    def _firms_spec(self) -> dict:
+        """The ``FIRMS_PRODUCTS`` entry for ``self.short_name``."""
+        try:
+            return self.FIRMS_PRODUCTS[self.short_name]
+        except KeyError:
+            raise ValueError(
+                f"No FIRMS point product '{self.short_name}'; choose from {sorted(self.FIRMS_PRODUCTS)}"
+            ) from None
+
+    def _init_earth_engine(self) -> None:
+        """Initialise GEE, with the service-account key in ``GEE_SERVICE_ACCOUNT_KEY`` if present."""
+        project = os.getenv("GEE_PROJECT") or os.getenv("EE_PROJECT")
+        key_path = Path(os.getenv("GEE_SERVICE_ACCOUNT_KEY", "gee-key.json"))
+        if key_path.exists():
+            email = json.loads(key_path.read_text())["client_email"]
+            ee.Initialize(ee.ServiceAccountCredentials(email, str(key_path)), project=project)
+        else:
+            ee.Initialize(project=project)
+
+    def _fetch_firms_gee(self, start: str, end: str) -> pd.DataFrame:
+        """Archived S-NPP NRT points in ``self.bbox`` between ``start`` and ``end`` (inclusive)."""
+        if not self._ee_ready:
+            self._init_earth_engine()
+            self._ee_ready = True
+
+        rows = []
+        for year in range(int(start[:4]), int(end[:4]) + 1):
+            fc = (ee.FeatureCollection(self.FIRMS_GEE_NRT_ASSET.format(year=year))
+                  .filterBounds(ee.Geometry.Rectangle(list(self.bbox)))
+                  .filter(ee.Filter.rangeContains("acq_date", start, end)))
+            n = fc.size().getInfo()
+            for offset in range(0, n, self.FIRMS_GEE_PAGE):
+                page = ee.FeatureCollection(fc.toList(self.FIRMS_GEE_PAGE, offset)).getInfo()
+                for f in page["features"]:
+                    lon, lat = f["geometry"]["coordinates"]
+                    rows.append({**f["properties"], "longitude": lon, "latitude": lat})
+
+        df = pd.DataFrame(rows, columns=list(self._firms_spec()["columns"]))
+        df["source"] = "GEE_VNP14IMGTDL_NRT"
+        return df
+
+    def _fetch_firms_api(self, start: str, end: str, source: str) -> pd.DataFrame:
+        """FIRMS API points of ``source`` in ``self.bbox``, queried in 5-day chunks."""
+        map_key = os.getenv("MAP_KEY")
+        if not map_key:
+            raise RuntimeError("MAP_KEY is not set; get one at https://firms.modaps.eosdis.nasa.gov/api/map_key/")
+        bbox_str = ",".join(f"{v:.5f}" for v in self.bbox)
+
+        frames = []
+        day = datetime.strptime(start, "%Y-%m-%d")
+        end_dt = datetime.strptime(end, "%Y-%m-%d")
+        while day <= end_dt:
+            days = min(self.FIRMS_API_MAX_DAYS, (end_dt - day).days + 1)
+            url = self.FIRMS_API_URL.format(
+                key=map_key, source=source, bbox=bbox_str,
+                days=days, date=day.strftime("%Y-%m-%d"),
+            )
+            resp = requests.get(url, timeout=120)
+            resp.raise_for_status()
+            if not resp.text.startswith("latitude"):
+                # FIRMS answers errors (bad key, quota) with HTTP 200 and a plain message
+                raise RuntimeError(f"FIRMS API error for {day:%Y-%m-%d}: {resp.text[:200]}")
+            frames.append(pd.read_csv(io.StringIO(resp.text)))
+            day += timedelta(days=days)
+
+        df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        df = df.reindex(columns=list(self._firms_spec()["columns"]))
+        df["source"] = f"FIRMS_API_{source}"
+        return df
+
+    def _download_firms_points(self, date_ranges: list[tuple[str, str]]) -> list[str]:
+        """Fetch FIRMS points for ``date_ranges`` and save them as one CSV per range and source.
+
+        CSVs go next to ``granule_dir`` (not in it), so the raw points survive
+        ``_cleanup_raw_files``. Days no source of the product covers are logged
+        and skipped. Sets ``self._firms_queried_dates`` to the days actually queried.
+        """
+        sources = self._firms_spec()["sources"]
+        out_dir = Path(self.granule_dir).parent / "points"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # NRT keeps arriving for ~a day; don't mark recent days as done
+        settled = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")
+
+        files, self._firms_queried_dates = [], set()
+        for start, end in date_ranges:
+            parts = []
+            for kind, source, first, last in sources:
+                s, e = max(start, first), min(end, last or end)
+                if s <= e:
+                    parts.append((kind, source, s, e))
+
+            wanted = {d.strftime("%Y-%m-%d") for d in pd.date_range(start, end)}
+            covered = {d.strftime("%Y-%m-%d") for _, _, s, e in parts for d in pd.date_range(s, e)}
+            if wanted - covered:
+                logger.warning(
+                    f"⚠️ No {self.short_name} source for {len(wanted - covered)} day(s) of {start} → {end} "
+                    f"(sources: {[(src, first, last) for _, src, first, last in sources]})"
+                )
+
+            for kind, source, s, e in parts:
+                logger.info(f"🔥 Fetching {self.short_name} points ({source}) {s} → {e} for bbox {self.bbox}")
+                df = self._fetch_firms_gee(s, e) if kind == "gee" else self._fetch_firms_api(s, e, source)
+                path = out_dir / f"{self.short_name}_{source}_{s}_{e}.csv"
+                df.sort_values(["acq_date", "acq_time"]).to_csv(path, index=False)
+                logger.info(f"Saved {len(df)} fire points to {path}")
+                files.append(str(path))
+                self._firms_queried_dates.update(
+                    d.strftime("%Y-%m-%d") for d in pd.date_range(s, e) if d.strftime("%Y-%m-%d") < settled
+                )
+        return files
+
+    def _assign_overpasses(self, df: pd.DataFrame) -> pd.Series:
+        """Label each point with its overpass start time, ``YYYY-MM-DDTHHMM`` (UTC).
+
+        Points are split into overpasses wherever consecutive acquisition times
+        are more than ``FIRMS_OVERPASS_GAP_MIN`` minutes apart.
+        """
+        acq_time = df["acq_time"].astype(int)
+        t = (pd.to_datetime(df["acq_date"])
+             + pd.to_timedelta(acq_time // 100, unit="h")
+             + pd.to_timedelta(acq_time % 100, unit="min"))
+        ordered = t.sort_values()
+        group = (ordered.diff() > pd.Timedelta(minutes=self.FIRMS_OVERPASS_GAP_MIN)).cumsum()
+        start = ordered.groupby(group).transform("min")
+        return start.dt.strftime("%Y-%m-%dT%H%M").reindex(df.index)
+
+    def _stream_firms_points(
+        self,
+        patches_grp: zarr.Group,
+        compressor,
+        tile_to_grid: dict,
+        patch_size: int,
+    ) -> set[str]:
+        """Rasterise FIRMS points into the sparse MajorTOM Zarr, one time step per overpass.
+
+        Patches sit on the MODIS sinusoidal pixel grid at the run's pixel size
+        (375 m for VIIRS, co-registered with ``VNP14IMG_dataset.zarr``; 1 km for
+        MCD14ML). Time keys are the overpass start, ``YYYY-MM-DDTHHMM`` UTC.
+        Each variable keeps the max over the points in a pixel and its
+        ``FIRMS_PRODUCTS`` no-detection value elsewhere:
+
+        - ``frp`` float32 MW, 0 = no detection
+        - ``confidence`` uint8: VIIRS 1/2/3 = low/nominal/high, 0 = no detection;
+          MCD14ML 0-100 %, 255 = no detection
+        - brightness temperatures float32 K, NaN = no detection
+        - ``type`` (MCD14ML) uint8: 0 vegetation fire, 1 volcano, 2 other static
+          land source, 3 offshore; 255 = no detection
+
+        Points carry no record of where the satellite looked, so "no detection"
+        includes cloud and unobserved pixels; only patches with >= 1 detection
+        are written. Each overpass group stores ``source``, ``satellite`` and
+        ``n_points`` as attributes.
+
+        Returns the days queried, for the processed-dates index.
+        """
+        HALF = patch_size
+        spec = self._firms_spec()
+        variables = self.variable if isinstance(self.variable, (list, tuple)) else [self.variable]
+        unknown = set(variables) - set(spec["variables"])
+        if unknown:
+            raise ValueError(f"Unsupported {self.short_name} variables {sorted(unknown)}; choose from {sorted(spec['variables'])}")
+
+        queried = set(self._firms_queried_dates)
+        frames = [pd.read_csv(f) for f in self.files]
+        df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        if df.empty:
+            logger.info("No FIRMS fire points in this batch")
+            return queried
+
+        cells = self._cells_in_bbox(tile_to_grid)
+        if not cells:
+            return queried
+        area, cell_rows, cell_cols = self._viirs_target_area(cells, HALF)
+
+        if spec["confidence_codes"]:
+            df["confidence"] = df["confidence"].astype(str).str.lower().map(spec["confidence_codes"])
+        df["overpass"] = self._assign_overpasses(df)
+        patches_grp.attrs["time_key"] = "overpass start, YYYY-MM-DDTHHMM UTC"
+        patches_grp.attrs["no_detection_value"] = {
+            v: (None if np.isnan(f) else f) for v, (_, f) in spec["variables"].items() if v in variables
+        }
+        written_counts = defaultdict(int)
+
+        for overpass, pts in tqdm(df.groupby("overpass"), desc=f"{self.short_name} overpasses"):
+            lat, lon = pts["latitude"].to_numpy(), pts["longitude"].to_numpy()
+            hits = np.zeros(area.shape, dtype=np.uint8)
+            self._rasterise_points_max(hits, area, lat, lon, np.ones(len(pts), dtype=np.uint8))
+            grids = {}
+            for var in variables:
+                # Max per pixel on a NaN grid, then the no-detection value: a plain
+                # fill would win the max when it is large (e.g. 255).
+                dtype, fill = spec["variables"][var]
+                grid = np.full(area.shape, np.nan, dtype=np.float32)
+                self._rasterise_points_max(grid, area, lat, lon, pts[var].to_numpy(dtype=np.float32))
+                grids[var] = np.where(np.isnan(grid), fill, grid).astype(dtype)
+
+            attrs = {
+                "source": ",".join(sorted(pts["source"].astype(str).unique())),
+                "satellite": ",".join(sorted(pts["satellite"].astype(str).unique())),
+                "n_points": int(len(pts)),
+            }
+            for (gid, _, _), r, c in zip(cells, cell_rows, cell_cols):
+                window = (slice(r - HALF, r + HALF), slice(c - HALF, c + HALF))
+                if not hits[window].any():
+                    continue
+                for var in variables:
+                    self._write_patch(patches_grp, var, overpass, str(gid), grids[var][window], spec["variables"][var][0], compressor)
+                    patches_grp[var][overpass].attrs.update(attrs)
+                written_counts[overpass] += 1
+
+        for key, cnt in sorted(written_counts.items()):
+            logger.info(f"Written {cnt} patches for overpass {key}")
+
+        return queried | {k[:10] for k in written_counts}
 
     def _stream_modis_tiles(
         self,

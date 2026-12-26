@@ -8,6 +8,7 @@ from tqdm.auto import tqdm
 from typing import Union
 import logging
 import itertools
+import json
 import geopandas as gpd
 from pathlib import Path
 import itertools
@@ -170,6 +171,48 @@ def generate_bboxes_fixed(lat_min=-70, lat_max=70, lon_min=-70, lon_max=70, n_la
             float(lat + lat_step)
         ])
     return bboxes
+
+
+def load_event_locations(path: Union[str, Path], buffer_deg: float = 1.0, days_before: int = 0) -> list[dict]:
+    """
+    Turn an event list (e.g. Copernicus EMS activations) into download jobs.
+
+    Parameters
+    ----------
+    path : str | Path
+        JSON list of objects with ``name``, ``centroid`` (WKT ``"POINT (lon lat)"``),
+        ``activationTime`` and ``lastUpdate`` (ISO timestamps).
+    buffer_deg : float
+        Half-width of the bbox around each centroid, in degrees.
+    days_before : int
+        Days added before ``activationTime``.
+
+    Returns
+    -------
+    List of dicts with ``name``, ``bbox`` ([lon_min, lat_min, lon_max, lat_max],
+    clipped to valid lat/lon) and ``date_range`` (``YYYY-MM-DD`` start, end).
+    """
+    from shapely import wkt
+
+    with open(path) as fh:
+        events = json.load(fh)
+
+    jobs = []
+    for event in events:
+        point = wkt.loads(event["centroid"])
+        start = pd.Timestamp(event["activationTime"]).normalize() - pd.Timedelta(days=days_before)
+        end = pd.Timestamp(event["lastUpdate"]).normalize()
+        jobs.append({
+            "name": event["name"],
+            "bbox": [
+                max(point.x - buffer_deg, -180.0),
+                max(point.y - buffer_deg, -90.0),
+                min(point.x + buffer_deg, 180.0),
+                min(point.y + buffer_deg, 90.0),
+            ],
+            "date_range": (start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")),
+        })
+    return jobs
 
 
 def clip_file(dataset:Union[xr.DataArray, xr.Dataset], 

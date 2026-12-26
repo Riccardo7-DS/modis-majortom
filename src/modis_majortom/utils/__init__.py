@@ -7,6 +7,7 @@ from .general import (
     meters_to_degrees_lat,
     meters_to_degrees_lon,
     generate_bboxes_fixed,
+    load_event_locations,
     generate_bboxes_from_resolution,
     clip_file,
     subsetting_by_names,

@@ -32,6 +32,9 @@ package as a dependency (`docs/DIFFUSION_MODEL.md` there has the full write-up).
 | `VIIRS_500m_night_daily` | VNP46A2 | 500 m | Daily night lights |
 | `VIIRS_500m_night_monthly` | VNP46A3 | 500 m | Monthly night lights |
 | `modis_cloud_mask` | MOD35_L2 | 1 km | Cloud detection confidence |
+| `viirs_active_fires` | VNP14IMG (V002) | 375 m | VIIRS/NPP active-fire mask + FRP, daily composite (swath, geolocated with VNP03IMG) |
+| `firms_nrt` | FIRMS VIIRS NRT points | 375 m | Operational (NRT) fire detections, FRP + confidence per overpass: S-NPP NRT archive on GEE (≤ 2021) or FIRMS API `VIIRS_NOAA21_NRT` (≥ 2024-01-17) |
+| `modis_fire_locations` | MCD14ML (C6.1) via FIRMS `MODIS_SP` | 1 km | MODIS Terra + Aqua fire locations, FRP + confidence (0–100 %) per overpass, 104 px ≈ 96 km patches |
 
 ## Installation
 
@@ -125,6 +128,8 @@ python -m modis_majortom.eo_data.pipeline_data \
 
 This splits the globe into 96 tiles (8×12), filters out ocean-only tiles via GEE (≥30% land), and streams all patches from every land tile into a single shared `data/modis/MOD09GQ_dataset.zarr`. Each tile tracks its own processed-date index (`*.index.json`) so the run is safe to interrupt and resume.
 
+**Event-based download and fire products** (`--locations`, `viirs_active_fires`, `firms_nrt`, `modis_fire_locations`): see [docs/fire_products.md](docs/fire_products.md).
+
 #### Key Arguments
 
 | Argument | Default | Description |
@@ -144,6 +149,9 @@ This splits the globe into 96 tiles (8×12), filters out ocean-only tiles via GE
 | `--add_variables` | `False` | Add variables to existing Zarr without re-downloading |
 | `--variables_override` | — | Comma-separated list of specific bands |
 | `-d` / `--delete_temp` | `False` | Delete raw HDF files after each tile to save disk |
+| `--locations` | — | Events JSON; one bbox + date range per event instead of tiling |
+| `--event_buffer_deg` | `1.0` | Half-width of each event bbox (degrees) |
+| `--event_days_before` | `0` | Days downloaded before each event's activation |
 
 ### Python API
 

@@ -1,5 +1,5 @@
 from .modis import EarthAccessDownloader
-from ..utils import generate_bboxes_fixed, init_logging, tile_has_min_land_fraction, plot_boxes_on_map
+from ..utils import generate_bboxes_fixed, init_logging, load_event_locations, tile_has_min_land_fraction, plot_boxes_on_map
 # from osgeo import gdal
 from ..definitions import DATA_PATH
 from pathlib import Path
@@ -46,6 +46,9 @@ parser.add_argument("--majortom_grid", action="store_true", help="Reproject to M
 parser.add_argument("--output_format", type=str, choices=["tiff", "zarr"], default=os.getenv("output_format", "zarr"), help="Output format for downloaded data")
 parser.add_argument("--add_variables", action="store_true", default=False, help="Add new variables to an existing zarr store without re-appending existing time steps")
 parser.add_argument("--variables_override", type=str, default=None, help="Comma-separated list of variables to download instead of the product defaults (e.g. 'sur_refl_b03')")
+parser.add_argument("--locations", type=str, default=None, help="JSON list of events (name, centroid 'POINT (lon lat)', activationTime, lastUpdate). Replaces the bbox tiling and --start_date/--end_date with one bbox and date range per event")
+parser.add_argument("--event_buffer_deg", type=float, default=1.0, help="Half-width in degrees of the bbox built around each event centroid (--locations only)")
+parser.add_argument("--event_days_before", type=int, default=0, help="Extra days to download before each event's activationTime, e.g. for a pre-fire baseline (--locations only)")
 args = parser.parse_args()
 
 if args.majortom_grid and args.output_format != "zarr":
@@ -116,6 +119,50 @@ products = {
             "raw_data_type" : "h5"
         },
 
+        # VIIRS/NPP Active Fires 6-Min L2 Swath 375 m. Geolocation comes from the
+        # matching VNP03IMG granule, fetched per swath. For the last ~week only, use
+        # short_name "VNP14IMG_NRT" (LANCE keeps a rolling window, no archive).
+        "viirs_active_fires": {
+            "short_name": "VNP14IMG",
+            "variables": ["fire_mask",
+                          "frp"
+            ],
+            "raw_data_type": "nc",
+            "collection": "002",
+            "resolution": 375,
+            "patch_size": 128
+        },
+
+        # Operational (NRT) VIIRS 375 m fire detections as points, rasterised per
+        # overpass on the viirs_active_fires grid. Source picked by date: S-NPP NRT
+        # archive on GEE (<= 2021) or FIRMS API VIIRS_NOAA21_NRT (>= 2024-01-17,
+        # needs MAP_KEY). Variables: frp, confidence, bright_ti4, bright_ti5.
+        "firms_nrt": {
+            "short_name": "VIIRS_NRT_FIRMS",
+            "variables": ["frp",
+                          "confidence"
+            ],
+            "raw_data_type": "csv",
+            "collection": "nrt",
+            "resolution": 375,
+            "patch_size": 128
+        },
+
+        # MODIS C6.1 Terra + Aqua fire locations (MCD14ML, version 6.03) via FIRMS
+        # MODIS_SP (needs MAP_KEY), rasterised per overpass on the MODIS 1 km grid.
+        # patch_size 52 → 104 px ≈ 96.4 km patches, ~ the viirs_active_fires footprint.
+        # Variables: frp, confidence (0-100 %), brightness, bright_t31, type.
+        "modis_fire_locations": {
+            "short_name": "MCD14ML",
+            "variables": ["frp",
+                          "confidence"
+            ],
+            "raw_data_type": "csv",
+            "collection": "061",
+            "resolution": 1000,
+            "patch_size": 52
+        },
+
         "land_cover": {
             "short_name": "MCD12Q1",
             "variables": ["LC_Type1",
@@ -180,41 +227,49 @@ short_name = products[args.product]["short_name"]
 raw_data_type = products[args.product]["raw_data_type"]
 resolution = products[args.product].get("resolution", None)
 patch_size = products[args.product].get("patch_size", 256)
+collection = products[args.product].get("collection", "061")
 
 logger.info(f"Starting download for product: {args.product} ({short_name}) with variables: {variables}, patch_size: {patch_size}")
 
-start = args.start_date
-end = args.end_date
 batch_days = args.batch_days
 
-bboxes = generate_bboxes_fixed(
-        lon_min=args.lon_min,
-        lon_max=args.lon_max,
-         lat_min=args.lat_min,
-        lat_max=args.lat_max,
-        n_lon=args.n_lon,
-        n_lat=args.n_lat,
-)
-
-logger.info(f"Generated {len(bboxes)} total tiles for the area of interest.")
-
-if os.path.exists(Path(DATA_PATH) / "water_min.npy"):
-    logger.info("Loading precomputed filtered bounding boxes from water_min.npy")
-    water_min = np.load(Path(DATA_PATH) / "water_min.npy", allow_pickle=True).tolist()
-
+if args.locations:
+    # Event mode: one bbox + date range per event, no tiling or land filter
+    events = load_event_locations(args.locations, buffer_deg=args.event_buffer_deg, days_before=args.event_days_before)
+    jobs = [(e["bbox"], e["date_range"]) for e in events]
+    for e in events:
+        logger.info(f"Event '{e['name']}': bbox={e['bbox']}, dates={e['date_range']}")
 else:
-    water_min = [
-        tile
-        for tile in tqdm(bboxes, desc="Filtering tiles")
-        if tile_has_min_land_fraction(tile, scale=250, min_percentage=30)
-    ]
-    np.save(Path(DATA_PATH) / "water_min.npy", np.array(water_min))
+    bboxes = generate_bboxes_fixed(
+            lon_min=args.lon_min,
+            lon_max=args.lon_max,
+             lat_min=args.lat_min,
+            lat_max=args.lat_max,
+            n_lon=args.n_lon,
+            n_lat=args.n_lat,
+    )
 
-logger.info(f"Selected {len(water_min)} tiles out of {len(bboxes)} total tiles")
-# plot_boxes_on_map(water_min)
+    logger.info(f"Generated {len(bboxes)} total tiles for the area of interest.")
+
+    if (Path(DATA_PATH) / "water_min.npy").exists():
+        logger.info("Loading precomputed filtered bounding boxes from water_min.npy")
+        water_min = np.load(Path(DATA_PATH) / "water_min.npy", allow_pickle=True).tolist()
+
+    else:
+        water_min = [
+            tile
+            for tile in tqdm(bboxes, desc="Filtering tiles")
+            if tile_has_min_land_fraction(tile, scale=250, min_percentage=30)
+        ]
+        np.save(Path(DATA_PATH) / "water_min.npy", np.array(water_min))
+
+    logger.info(f"Selected {len(water_min)} tiles out of {len(bboxes)} total tiles")
+    # plot_boxes_on_map(water_min)
+
+    jobs = [(bbox, (args.start_date, args.end_date)) for bbox in water_min]
 
 # Loop over each bounding box and download
-for i, bbox in tqdm(enumerate(water_min), desc="Processing tiles for download", total=len(water_min)):
+for i, (bbox, (start, end)) in tqdm(enumerate(jobs), desc="Processing tiles for download", total=len(jobs)):
     downloader = None
     try:
 
@@ -226,7 +281,7 @@ for i, bbox in tqdm(enumerate(water_min), desc="Processing tiles for download", 
             bbox= bbox,
             variables=variables,
             date_range=(start, end),
-            collection_name=f"{short_name}_061",
+            collection_name=f"{short_name}_{collection}",
             output_format=args.output_format,
             raw_data_type=raw_data_type,
             add_new_variables=args.add_variables,

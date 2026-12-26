@@ -503,22 +503,47 @@ class ERA5Source(AncillarySource):
 # 6.  LAISource
 # ---------------------------------------------------------------------------
 
-def _fparlai_qc_bad(qc: np.ndarray) -> np.ndarray:
-    """FparLai_QC bad-pixel mask (MCD15A3H / MOD15A2H bit layout).
+FPARLAI_SCF_MAIN = 0            # main RT method, no saturation
+FPARLAI_SCF_MAIN_SATURATED = 1  # main RT method used with saturation (dense canopies, high LAI)
+FPARLAI_SCF_BACKUP_GEOMETRY = 2 # backup empirical method (bad sun-view geometry)
+FPARLAI_SCF_BACKUP_OTHER = 3    # backup empirical method (other reasons)
+FPARLAI_SCF_FILL = 4            # not produced
 
-    Bit 0     MODLAND_QC   0 = good quality (main RT method), 1 = other (backup/fill)
-    Bits 4-5  CloudState   00 = no significant clouds present, else = cloud present/undefined
+
+def fparlai_qc_fields(qc: np.ndarray) -> dict[str, np.ndarray]:
+    """Decode FparLai_QC (MCD15A3H / MOD15A2H, MOD15 user guide):
+
+    Bit 0     MODLAND_QC   0 = good quality (main method, with or without saturation), 1 = other
+    Bit 1     Sensor       0 = Terra, 1 = Aqua
+    Bit 2     DeadDetector 0 = detectors fine
+    Bits 3-4  CloudState   00 clear, 01 significant clouds, 10 mixed, 11 not set (assumed clear)
+    Bits 5-7  SCF_QC       retrieval path, see the FPARLAI_SCF_* constants
+    """
+    qc = np.asarray(qc, dtype=np.uint8)
+    return {
+        "modland": qc & 0b1,
+        "sensor": (qc >> 1) & 0b1,
+        "dead_detector": (qc >> 2) & 0b1,
+        "cloud_state": (qc >> 3) & 0b11,
+        "scf": (qc >> 5) & 0b111,
+    }
+
+
+def _fparlai_qc_bad(qc: np.ndarray) -> np.ndarray:
+    """FparLai_QC bad-pixel mask: True = BAD (exclude from supervision).
+
+    Good = MODLAND_QC 0 (main RT method, *including* saturated retrievals) and CloudState 00.
+    Backup-algorithm, fill and cloudy/mixed composites are excluded.
+
+    Before 2026-12-21 this read CloudState from bits 4-5: that dropped every saturated main
+    retrieval (bit 5, the high-LAI pixels) and kept "significant clouds" (bit 3).
 
     Duplicated here rather than imported from ``eo_data.modis.MODISQCMask`` so
     this module stays free of that module's heavy optional deps (earthaccess,
-    ee/geemap, rasterio) — this is a 2-instruction bitmask, not worth the coupling.
-
-    Returns True = BAD (exclude from supervision).
+    ee/geemap, rasterio).
     """
-    qc = np.asarray(qc, dtype=np.uint8)
-    modland_bad = (qc & 0b1) != 0
-    cloud_state = (qc >> 4) & 0b11
-    return modland_bad | (cloud_state != 0)
+    f = fparlai_qc_fields(qc)
+    return (f["modland"] != 0) | (f["cloud_state"] != 0)
 
 
 class LAISource(AncillarySource):
